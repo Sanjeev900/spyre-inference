@@ -103,14 +103,14 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
     ):
         monkeypatch.setattr(load, name, record(name))
     monkeypatch.setattr(load, "get_model_architecture", lambda config: (None, "FakeModel"))
     monkeypatch.setattr(load, "configure_pooling_for_spyre", record("configure_pooling", True))
     monkeypatch.setattr(load, "encoder_len_ladder", lambda config: [])
     monkeypatch.setattr(
-        load, "compile_for_spyre", lambda model, config: calls.append("compile") or (model, 3)
+        load, "compile_for_spyre", lambda model, config: calls.append("compile") or model
     )
     monkeypatch.setattr(load.SpyreShapeBucketer, "for_config", staticmethod(lambda config: None))
     return calls
@@ -131,11 +131,11 @@ def test_the_loader_runs_the_shared_steps_and_returns_the_wrapper(steps) -> None
         "fix_padded_model",
         "resolve_kv_scales",
         "move_model_to_spyre",
-        "apply_multimodal_patches",
+        "check_multimodal_towers",
         "compile",
     ]
     assert isinstance(wrapper, _SpyreModelWrapper) and wrapper._model is model
-    assert runner.pooling_on_spyre is False and runner.compiled_tower_blocks == 3
+    assert runner.pooling_on_spyre is False
     assert wrapper._keep_outputs_on_device is False
 
 
@@ -431,7 +431,7 @@ def test_load_model_through_upstreams_body() -> None:
         upstream.compile_model_with_stock_torch = lambda model, config: stock.append(model)
         # Not enforce_eager: that resets the mode to NONE and upstream's stock branch
         # would never run. The block compile itself is stubbed to keep the model on CPU.
-        load.compile_for_spyre = lambda model, config: (model, 0)
+        load.compile_for_spyre = lambda model, config: model
         device_shims.install()
         config = VllmConfig(
             model_config=ModelConfig(
@@ -479,3 +479,32 @@ def test_load_model_through_upstreams_body() -> None:
         "STOCK_COMPILES": "0",
         "MEMORY": "0",
     }, result.stdout[-3000:]
+
+
+def test_move_model_to_spyre_keeps_the_named_parameters_on_host(monkeypatch) -> None:
+    from spyre_inference.v1.worker import model_load
+
+    monkeypatch.setattr(model_load, "keep_attention_buffers_on_host", lambda: None)
+
+    class Head(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.markov_w1 = nn.Embedding(8, 4)
+
+    class Draft(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = Head()
+            self.fc = nn.Linear(4, 4)
+            self.draft_id_to_target_id = nn.Parameter(torch.zeros(8))
+
+    draft = Draft()
+    model_load.move_model_to_spyre(
+        draft,
+        torch.device("meta"),
+        keep_on_host=("model.markov_w1", "draft_id_to_target_id"),
+    )
+    assert draft.model.markov_w1.weight.device.type == "cpu"
+    assert draft.draft_id_to_target_id.device.type == "cpu"
+    assert draft.fc.weight.device.type == "meta"
+    assert draft.fc.bias is not None and draft.fc.bias.device.type == "meta"
